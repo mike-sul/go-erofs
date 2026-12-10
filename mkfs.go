@@ -864,6 +864,7 @@ func (fsys *Writer) Link(oldname, newname string) error {
 	dst := &fsEntry{
 		path: newname,
 		ino:  src.ino,
+		link: true,
 	}
 	fsys.addChild(dst)
 	return nil
@@ -1071,6 +1072,7 @@ type fsEntry struct {
 	children []*fsEntry
 
 	removed bool // true if removed by a whiteout in a merge layer
+	link    bool // a further name of an existing inode, from Link or CopyFrom
 }
 
 // hardlinkKey identifies a source inode for hard-link detection during a
@@ -1192,6 +1194,7 @@ type erofsEntry struct {
 	contiguous    bool  // data blocks are contiguous; use large chunk size
 	chunkBits     uint8 // per-entry chunk bits (0 = use global)
 	metadataOnly  bool  // chunk-based layout even without chunks
+	linkName      bool  // a further name of the inode, not the one it was created under
 	erofsFileType uint8
 
 	// EROFS layout (assigned during planning)
@@ -1523,6 +1526,7 @@ func (fsys *Writer) add(p string, info fs.FileInfo, hardlinks map[hardlinkKey]*f
 	} else {
 		fsys.addChild(fe)
 	}
+	fe.link = secondaryHardlink
 
 	if secondaryHardlink {
 		// Metadata and data are already owned by the first name seen for
@@ -1887,6 +1891,7 @@ func (fsys *Writer) fsToErofs(entry *fsEntry) *erofsEntry {
 		dataBytes:     ino.dataBytes,
 		xattrs:        ino.xattrs,
 		erofsFileType: modeToFileType(ino.mode),
+		linkName:      entry.link,
 	}
 }
 

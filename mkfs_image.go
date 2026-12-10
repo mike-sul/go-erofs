@@ -238,7 +238,7 @@ func (fsys *Writer) copyFromImage(img *image, hardlinks map[hardlinkKey]*fsInode
 			}
 		}
 
-		fe := &fsEntry{path: cur.path, ino: ino}
+		fe := &fsEntry{path: cur.path, ino: ino, link: secondaryHardlink}
 
 		if !secondaryHardlink {
 			switch typ {
@@ -318,6 +318,7 @@ func (fsys *Writer) copyFromImage(img *image, hardlinks map[hardlinkKey]*fsInode
 		} else if existing, ok := fsys.byPath[cur.path]; ok {
 			// Merge overwrites: replace fsInode but preserve tree linkage.
 			fsys.replaceInode(existing, ino)
+			existing.link = secondaryHardlink
 		} else {
 			fsys.addChild(fe)
 		}
