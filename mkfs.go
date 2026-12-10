@@ -46,6 +46,7 @@ type Writer struct {
 	spoolOff     int64    // current byte offset in spool
 	tempDir      string   // from WithTempDir
 	noInlineData bool     // from WithNoInlineData
+	composefs    bool     // from WithComposefsV1
 	implicitDir  ImplicitDirFunc
 	cpBuf        []byte // shared buffer for io.Copy into File
 	padBuf       []byte // shared zero buffer for padding (block-sized, lazy)
@@ -96,6 +97,7 @@ func Create(out io.Writer, opts ...CreateOpt) *Writer {
 		dataFile:     o.dataFile,
 		tempDir:      o.tempDir,
 		noInlineData: o.noInlineData,
+		composefs:    o.composefs,
 		implicitDir:  o.implicitDir,
 	}
 
@@ -103,6 +105,10 @@ func Create(out io.Writer, opts ...CreateOpt) *Writer {
 		if err := fsys.setBlockSize(o.blockSize); err != nil {
 			fsys.wErr = err
 		}
+	}
+
+	if fsys.wErr == nil && o.composefs && o.hasBuildTime {
+		fsys.wErr = errors.New("mkfs: composefs sets the build time, WithBuildTime cannot be used")
 	}
 
 	if o.dataFile != nil {
@@ -182,6 +188,65 @@ func WithDataFile(f *os.File) CreateOpt {
 func WithTempDir(dir string) CreateOpt {
 	return func(o *createOptions) {
 		o.tempDir = dir
+	}
+}
+
+// WithComposefsV1 writes the image in the composefs format, version 1: the
+// same bytes as mkcomposefs --min-version=1 writes for the same tree, so that
+// the image has the same fs-verity digest.
+//
+// The layout is fixed: 4096-byte blocks, no data device, and the earliest
+// mtime as the build time. With WithBuildTime, every call that changes the
+// tree returns an error, and so does Close. A block size other than 4096, a
+// data file and WithNoInlineData are errors from Close.
+//
+// # The tree
+//
+// mkcomposefs rewrites the tree it reads before laying it out. The Writer
+// does not: for the same bytes the caller hands over the rewritten tree.
+//
+//   - An xattr trusted.overlay.NAME of the source is named
+//     trusted.overlay.overlay.NAME.
+//   - A regular file that is not empty and has no data in the image is a
+//     CreateHole of its size. It has the xattr trusted.overlay.metacopy: the
+//     bytes 00 24 00 01 followed by the 32 bytes of the file's sha256
+//     fs-verity digest, or nothing if it has no digest. If its data has a
+//     path, it has the xattr trusted.overlay.redirect: "/" and that path.
+//   - A whiteout of the source, a character device 0:0, is an empty regular
+//     file with the same permissions, owner, mtime and xattrs, and the
+//     xattrs trusted.overlay.overlay.whiteout and user.overlay.whiteout,
+//     both empty. The directory of its first name has
+//     trusted.overlay.overlay.whiteouts and user.overlay.whiteouts, both
+//     empty, and trusted.overlay.overlay.opaque and user.overlay.opaque,
+//     both "x".
+//   - The root has trusted.overlay.opaque "y" and, for every name 00 to ff it
+//     does not already have, a character device 0:0 of mode 0644 with the
+//     root's owner, mtime and security.selinux xattr.
+//
+// Names are one inode only while its link count is above 1. A hard-linked
+// inode is stored at the name it was created under, and for names taken in
+// by CopyFrom at the first of them in the order of the walk. If that name
+// has been removed, it is stored at the first name left, directories before
+// their subdirectories and names in order.
+//
+// # Limits
+//
+// A tree libcomposefs cannot lay out is an error from Close too. The xattrs of one
+// inode may take 65535 bytes, which is what the format holds; mkcomposefs
+// takes at most 32767 bytes from the tree it reads, before it adds its own.
+// One tree mkcomposefs writes is refused: a hole of more than 1017 chunks,
+// which is above 7.94 PiB, whose xattrs leave no room for the chunk entries
+// behind the inode. mkcomposefs puts them where no reader finds them.
+//
+// CopyFrom does not reproduce a composefs image it reads: a file whose data
+// is elsewhere comes back as data, and with MetadataOnly every file becomes
+// one without data.
+//
+// The tree is held in memory until Close, with the data of files of at most
+// 5000 bytes. The image is written through a fixed-size buffer.
+func WithComposefsV1() CreateOpt {
+	return func(o *createOptions) {
+		o.composefs = true
 	}
 }
 
@@ -726,6 +791,20 @@ func (fsys *Writer) Close() error {
 		buildTime, buildTimeNs = policy.result()
 	}
 
+	if fsys.composefs {
+		defer closeDirectData(fsys.root)
+		if fsys.blockSize != cfsBlockSize || len(fsys.devices) > 0 || fsys.noInlineData {
+			return fmt.Errorf("mkfs: composefs needs %d-byte blocks, no data device and inline data", cfsBlockSize)
+		}
+		if err := writeComposefs(fsys.out, root); err != nil {
+			return err
+		}
+		// Progress expects the entry count to be stored last.
+		fsys.progress.dataBytesWritten.Store(fsys.progress.dataBytes.Load())
+		fsys.progress.entriesWritten.Store(fsys.progress.entries.Load())
+		return nil
+	}
+
 	var chunkBits uint8
 	for cs := fsys.blockSize; cs < 4096; cs <<= 1 {
 		chunkBits++
@@ -1093,6 +1172,7 @@ type createOptions struct {
 	dataFile     *os.File // external data file for metadata-only mode
 	tempDir      string   // temp directory for spool file
 	noInlineData bool     // disable tail-packing for regular files
+	composefs    bool     // write the composefs version 1 layout
 	implicitDir  ImplicitDirFunc
 }
 
